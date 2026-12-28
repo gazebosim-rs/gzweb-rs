@@ -424,7 +424,15 @@ fn what_instances_repeat_is_bounded() {
         library(&format!(r#"name="{name}">"#)),
         "expands to more than",
     );
-    // Empty primitives take time too.
+    // Instances of nothing take time too.
+    let nothing = r##"<instance_node url="#N"/>"##.repeat(60);
+    error(library(&format!(">{nothing}")), "expands to more than");
+    let instances = Doc {
+        prim: String::new(),
+        ..library(&format!(">{}", INSTANCE.repeat(60)))
+    };
+    error(instances, "expands to more than");
+    // And empty primitives.
     let empty = r#"<triangles count="0"><p/></triangles>"#.repeat(60);
     let doc = Doc {
         prim: TRIANGLE.to_owned() + &empty,
@@ -485,6 +493,70 @@ fn an_unbound_symbol_names_a_material_itself() {
     };
     assert_eq!(material("mat"), Some(0));
     assert_eq!(material("other"), None);
+}
+
+#[test]
+fn a_bound_symbol_is_not_looked_up_as_a_material() {
+    let materials =
+        r##"<library_materials><material id="m"><instance_effect url="#gone"/></material>"##;
+    let with_m = |doc: Doc| {
+        let xml = doc.xml().replace("<library_materials>", materials);
+        parse(xml.as_bytes()).unwrap().roots[0].primitives[0].material
+    };
+    assert_eq!(with_m(Doc::default()), Some(0));
+    // Without its effect, an unbound one is no material.
+    let unbound = Doc {
+        scene: r##"<node><instance_geometry url="#tri"/></node>"##.into(),
+        ..Doc::default()
+    };
+    assert_eq!(with_m(unbound), None);
+}
+
+#[test]
+fn a_texture_has_its_coordinates_unless_its_path_is_too_long() {
+    let texture = |path: &str| {
+        let prim = r##"<triangles count="1" material="m"><input semantic="VERTEX" source="#vtx" offset="0"/><input semantic="TEXCOORD" source="#uv" offset="0"/><p>0 1 2</p></triangles>"##;
+        let uv = r##"<source id="uv"><float_array id="uv-a" count="6">0 0.5 1 0.25 0.75 1</float_array><technique_common><accessor source="#uv-a" count="3" stride="2"><param name="S" type="float"/><param name="T" type="float"/></accessor></technique_common></source><source id="pos">"##;
+        let xml = Doc {
+            prim: prim.into(),
+            effect: phong("").replace(
+                "<color>1 0 0 1</color>",
+                r#"<texture texture="img" texcoord="UV"/>"#,
+            ),
+            ..Doc::default()
+        }
+        .xml()
+        .replace(r#"<source id="pos">"#, uv)
+        .replace("a.png", path);
+        let s = parse(xml.as_bytes()).unwrap();
+        assert_eq!(
+            s.meshes[0].texcoords,
+            [[0.0, 0.5], [1.0, 0.25], [0.75, 1.0]]
+        );
+        s.materials[0]
+            .diffuse_texture
+            .as_ref()
+            .map(|t| t.path.len())
+    };
+    assert_eq!(texture(&"a".repeat(4096)), Some(4096));
+    assert_eq!(texture(&"a".repeat(4097)), None);
+}
+
+#[test]
+fn a_count_that_overflows_is_an_error() {
+    let input = r##"<input semantic="VERTEX" source="#vtx" offset="4294967294"/>"##;
+    for prim in [
+        format!(r#"<triangles count="4294967295">{input}</triangles>"#),
+        format!(
+            r#"<polylist count="2">{input}<vcount>4294967295 4294967295</vcount><p/></polylist>"#
+        ),
+    ] {
+        let doc = Doc {
+            prim,
+            ..Doc::default()
+        };
+        error(doc, "expected");
+    }
 }
 
 #[test]

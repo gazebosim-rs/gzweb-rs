@@ -74,7 +74,7 @@ fn floats<'a>(
     let acc = doc.get(source)?;
     let data = doc.get(&acc.source)?.as_float()?;
     let stride = acc.stride as usize;
-    if stride < min || acc.params.len() < min || acc.params.iter().any(|p| p.ty != "float") {
+    if stride < min || acc.float_params < min {
         return None;
     }
     let len = (acc.count as usize).checked_mul(stride)?;

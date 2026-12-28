@@ -611,8 +611,9 @@ pub(crate) struct Accessor<'a> {
     // Optional
     pub(crate) stride: u32,
 
-    // 0 or more
-    pub(crate) params: Vec<Param<'a>>,
+    // gz-collada: how many `<param>`s there are, or 0 if one isn't a float.
+    // Upstream kept them, for each primitive to check.
+    pub(crate) float_params: usize,
 }
 
 impl<'a> Accessor<'a> {
@@ -650,7 +651,11 @@ impl<'a> Accessor<'a> {
             // offset,
             source,
             stride,
-            params,
+            float_params: if params.iter().all(|p| p.ty == "float") {
+                params.len()
+            } else {
+                0
+            },
         })
     }
 }

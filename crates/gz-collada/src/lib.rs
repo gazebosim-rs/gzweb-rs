@@ -132,7 +132,8 @@ pub struct Node {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Primitive {
     pub mesh: usize,
-    /// `None` when the instance binds no material to the primitive's symbol.
+    /// The one the instance binds to the primitive's symbol, else the one with
+    /// the symbol as its id. `None` without either.
     pub material: Option<usize>,
 }
 

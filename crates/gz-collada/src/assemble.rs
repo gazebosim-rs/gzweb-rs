@@ -16,7 +16,7 @@ use crate::vendor::collada::{
     iter, Document, Effect, Geometry, ImageSource, Node, ShadeType, Texture,
 };
 
-/// Nodes plus primitives one document may expand to. `<instance_node>`s
+/// Nodes, primitives and their instances one document may expand to. `<instance_node>`s
 /// that each instance the next one twice grow exponentially.
 const BUDGET: usize = 1_000_000;
 
@@ -26,6 +26,9 @@ const MAX_DEPTH: usize = 256;
 
 /// Bytes of the names of a node that cost as much of the budget as the node.
 const NAME_BYTES: usize = 64;
+
+/// Bytes of the path of an image, which each material copies.
+const MAX_PATH: usize = 4096;
 
 struct Builder<'d, 'a> {
     doc: &'d Document<'a>,
@@ -131,6 +134,7 @@ impl<'a> Builder<'_, 'a> {
         self.controllers += node.instance_controllers;
         let mut primitives = Vec::new();
         for instance in &node.instance_geometry {
+            self.spend(1)?;
             let url = instance.url.as_str();
             let geometry = doc
                 .get(&instance.url)
@@ -142,23 +146,25 @@ impl<'a> Builder<'_, 'a> {
                 };
                 // The material this instance binds to the primitive's symbol,
                 // else, as in gz-common, the one with the symbol as its id.
-                // Without either, the default material.
+                // Without either that resolves, the default material.
                 let id = prim.material.and_then(|symbol| {
                     let binding = instance.materials.get(symbol);
                     let materials = &doc.library_materials.materials;
-                    binding
-                        .map(|binding| binding.target.as_str())
-                        .or_else(|| materials.contains_key(symbol).then_some(symbol))
+                    binding.map(|binding| binding.target.as_str()).or_else(|| {
+                        let effect = &materials.get(symbol)?.instance_effect.url;
+                        doc.get(effect).map(|_| symbol)
+                    })
                 });
                 let material = id.map(|id| self.material(id)).transpose()?;
                 primitives.push(crate::Primitive { mesh, material });
             }
         }
-        let mut children = Vec::with_capacity(node.children.len() + node.instance_node.len());
+        let mut children = Vec::new();
         for &child in &node.children {
             children.push(self.node(child)?);
         }
         for id in &node.instance_node {
+            self.spend(1)?;
             let library = *self
                 .library
                 .get(id)
@@ -358,8 +364,8 @@ fn texture(
         .and_then(|surface| doc.get(&surface.init_from));
     let image = via_sampler.or_else(|| doc.library_images.images.get(texture.texture))?;
     let path = match &image.source {
-        ImageSource::InitFrom(path) => clean_path(path)?,
-        // Embedded image data isn't supported.
+        ImageSource::InitFrom(path) if path.len() <= MAX_PATH => clean_path(path)?,
+        // No file has a longer path, and embedded image data isn't supported.
         _ => return None,
     };
     Some(crate::Texture {
