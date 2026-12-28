@@ -269,6 +269,17 @@ fn malformed_geometry_is_an_error_not_a_panic() {
 }
 
 #[test]
+fn inputs_without_a_usable_offset_are_errors() {
+    let polygons = |input: &str| Doc {
+        prim: format!(r#"<polygons count="1" material="m">{input}<p>0 1 2</p></polygons>"#),
+        ..Doc::default()
+    };
+    error(polygons(""), "incorrect index count");
+    let input = r##"<input semantic="VERTEX" source="#vtx" offset="4294967295"/>"##;
+    error(polygons(input), "offset 4294967295 is too large");
+}
+
+#[test]
 fn unused_broken_geometry_is_not_an_error() {
     // As in three.js, only what the scene instances is built.
     let s = Doc {
@@ -398,6 +409,154 @@ fn instance_node_expansion_is_bounded() {
     assert_eq!(node_count(&s), (1 << 11) - 1 + 1);
     // 2^21 nodes is past the budget.
     error(dag(20), "more than 1000000 nodes and primitives");
+}
+
+#[test]
+fn what_instances_repeat_is_bounded() {
+    let library = |inside: &str| Doc {
+        scene: r##"<node><instance_node url="#N"/></node>"##.repeat(20_000),
+        library_nodes: format!(r#"<node id="N" {inside}</node>"#),
+        ..Doc::default()
+    };
+    // Their names are copied.
+    let name = "n".repeat(4096);
+    error(
+        library(&format!(r#"name="{name}">"#)),
+        "expands to more than",
+    );
+    // Instances of nothing take time too.
+    let nothing = r##"<instance_node url="#N"/>"##.repeat(60);
+    error(library(&format!(">{nothing}")), "expands to more than");
+    let instances = Doc {
+        prim: String::new(),
+        ..library(&format!(">{}", INSTANCE.repeat(60)))
+    };
+    error(instances, "expands to more than");
+    // And empty primitives.
+    let empty = r#"<triangles count="0"><p/></triangles>"#.repeat(60);
+    let doc = Doc {
+        prim: TRIANGLE.to_owned() + &empty,
+        ..library(&format!(">{INSTANCE}"))
+    };
+    error(doc, "expands to more than");
+}
+
+#[test]
+fn chains_of_instances_fit_the_stack() {
+    let chain = |length: usize| {
+        let nodes = (1..length).map(|i| {
+            format!(
+                r##"<node id="N{i}"><instance_node url="#N{}"/></node>"##,
+                i + 1
+            )
+        });
+        Doc {
+            scene: r##"<node><instance_node url="#N1"/></node>"##.into(),
+            library_nodes: nodes.collect::<String>()
+                + &format!(r#"<node id="N{length}">{INSTANCE}</node>"#),
+            ..Doc::default()
+        }
+    };
+    assert_eq!(chain(255).parse().unwrap().triangle_count(), 1);
+    error(chain(256), "more than 256 deep");
+}
+
+#[test]
+fn primitives_that_share_a_large_source_take_no_longer() {
+    let started = std::time::Instant::now();
+    let zeros = "0 ".repeat(3_000_000);
+    let xml = Doc {
+        count: 1_000_000,
+        prim: TRIANGLE.repeat(20_000),
+        ..Doc::default()
+    }
+    .xml()
+    .replace(
+        r#"count="15">0 0 0 1 0 0 0 1 0 1 1 0 2 2 0"#,
+        &format!(r#"count="3000000">{zeros}"#),
+    );
+    assert_eq!(parse(xml.as_bytes()).unwrap().triangle_count(), 20_000);
+    // It took minutes when each read the whole source.
+    assert!(started.elapsed().as_secs() < 30);
+}
+
+#[test]
+fn an_unbound_symbol_names_a_material_itself() {
+    let material = |symbol: &str| {
+        let s = Doc {
+            prim: TRIANGLE.replace(r#"material="m""#, &format!(r#"material="{symbol}""#)),
+            ..Doc::default()
+        }
+        .parse()
+        .unwrap();
+        s.roots[0].primitives[0].material
+    };
+    assert_eq!(material("mat"), Some(0));
+    assert_eq!(material("other"), None);
+}
+
+#[test]
+fn a_bound_symbol_is_not_looked_up_as_a_material() {
+    let materials =
+        r##"<library_materials><material id="m"><instance_effect url="#gone"/></material>"##;
+    let with_m = |doc: Doc| {
+        let xml = doc.xml().replace("<library_materials>", materials);
+        parse(xml.as_bytes()).unwrap().roots[0].primitives[0].material
+    };
+    assert_eq!(with_m(Doc::default()), Some(0));
+    // Without its effect, an unbound one is no material.
+    let unbound = Doc {
+        scene: r##"<node><instance_geometry url="#tri"/></node>"##.into(),
+        ..Doc::default()
+    };
+    assert_eq!(with_m(unbound), None);
+}
+
+#[test]
+fn a_texture_has_its_coordinates_unless_its_path_is_too_long() {
+    let texture = |path: &str| {
+        let prim = r##"<triangles count="1" material="m"><input semantic="VERTEX" source="#vtx" offset="0"/><input semantic="TEXCOORD" source="#uv" offset="0"/><p>0 1 2</p></triangles>"##;
+        let uv = r##"<source id="uv"><float_array id="uv-a" count="6">0 0.5 1 0.25 0.75 1</float_array><technique_common><accessor source="#uv-a" count="3" stride="2"><param name="S" type="float"/><param name="T" type="float"/></accessor></technique_common></source><source id="pos">"##;
+        let xml = Doc {
+            prim: prim.into(),
+            effect: phong("").replace(
+                "<color>1 0 0 1</color>",
+                r#"<texture texture="img" texcoord="UV"/>"#,
+            ),
+            ..Doc::default()
+        }
+        .xml()
+        .replace(r#"<source id="pos">"#, uv)
+        .replace("a.png", path);
+        let s = parse(xml.as_bytes()).unwrap();
+        assert_eq!(
+            s.meshes[0].texcoords,
+            [[0.0, 0.5], [1.0, 0.25], [0.75, 1.0]]
+        );
+        s.materials[0]
+            .diffuse_texture
+            .as_ref()
+            .map(|t| t.path.len())
+    };
+    assert_eq!(texture(&"a".repeat(4096)), Some(4096));
+    assert_eq!(texture(&"a".repeat(4097)), None);
+}
+
+#[test]
+fn a_count_that_overflows_is_an_error() {
+    let input = r##"<input semantic="VERTEX" source="#vtx" offset="4294967294"/>"##;
+    for prim in [
+        format!(r#"<triangles count="4294967295">{input}</triangles>"#),
+        format!(
+            r#"<polylist count="2">{input}<vcount>4294967295 4294967295</vcount><p/></polylist>"#
+        ),
+    ] {
+        let doc = Doc {
+            prim,
+            ..Doc::default()
+        };
+        error(doc, "expected");
+    }
 }
 
 #[test]

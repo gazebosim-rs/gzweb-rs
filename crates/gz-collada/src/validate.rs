@@ -39,13 +39,14 @@ pub(crate) fn primitive(
     let expected = match prim.ty {
         // Not drawn.
         PrimitiveType::Lines | PrimitiveType::LineStrips => return Ok(()),
-        PrimitiveType::Triangles => u64::from(prim.count) * 3 * stride,
+        PrimitiveType::Triangles => (3 * u64::from(prim.count)).saturating_mul(stride),
         // Polylists read `<vcount>`; the others count each `<p>`.
         PrimitiveType::Polylist
         | PrimitiveType::Polygons
         | PrimitiveType::TriFans
         | PrimitiveType::TriStrips => {
-            prim.vcount.iter().map(|&n| u64::from(n)).sum::<u64>() * stride
+            let corners: u64 = prim.vcount.iter().map(|&n| u64::from(n)).sum();
+            corners.saturating_mul(stride)
         }
     };
     let found = prim.p.len() as u64;
@@ -85,8 +86,21 @@ fn accessor(doc: &Document<'_>, source: &Uri<'_, Accessor<'_>>) -> Result<(), St
 /// more than its `<node>` nesting, which the parser caps at 256.
 pub(crate) const MAX_XML_DEPTH: usize = 300;
 
-/// Fails if elements nest deeper than [`MAX_XML_DEPTH`]. A scan of the
-/// text, skipping comments, CDATA, processing instructions and the
+/// Most attributes of one element. COLLADA has at most a handful, and
+/// roxmltree compares each with all before it.
+const MAX_ATTRIBUTES: usize = 1000;
+
+/// Most bytes of an attribute's value. They are ids, names and URLs, which
+/// each reference to them hashes.
+const MAX_VALUE: usize = 4096;
+
+/// Most `xmlns` in a document. COLLADA has a few, and roxmltree copies those
+/// of the parents to each element with its own.
+const MAX_NAMESPACES: usize = 1000;
+
+/// Fails if elements nest deeper than [`MAX_XML_DEPTH`], or have more or
+/// longer attributes than [`MAX_ATTRIBUTES`], [`MAX_VALUE`] and
+/// [`MAX_NAMESPACES`] allow. A scan of the text, skipping comments, CDATA, processing instructions and the
 /// doctype; anything malformed is left to the XML parser to report.
 pub(crate) fn nesting(text: &str) -> Result<(), String> {
     let b = text.as_bytes();
@@ -98,15 +112,16 @@ pub(crate) fn nesting(text: &str) -> Result<(), String> {
             .map(|p| from + p + pattern.len())
     };
     let mut depth = 0usize;
+    let mut namespaces = 0;
     let mut i = 0;
     while let Some(at) = b[i..].iter().position(|&c| c == b'<').map(|p| i + p) {
         let rest = &b[at..];
         let end = if rest.starts_with(b"<!--") {
-            after(at, b"-->")
+            after(at + 4, b"-->")
         } else if rest.starts_with(b"<![CDATA[") {
             after(at, b"]]>")
         } else if rest.starts_with(b"<?") {
-            after(at, b"?>")
+            after(at + 2, b"?>")
         } else if rest.starts_with(b"<!") {
             // A doctype, possibly with an internal subset in brackets.
             let mut brackets = 0usize;
@@ -126,15 +141,36 @@ pub(crate) fn nesting(text: &str) -> Result<(), String> {
         } else {
             // A start tag; `>` may appear in quoted attribute values.
             let mut quote = None;
-            let close = rest.iter().position(|&c| {
+            let mut attributes = 0;
+            let mut longest = 0;
+            let close = rest.iter().enumerate().position(|(i, &c)| {
                 match (quote, c) {
-                    (None, b'"' | b'\'') => quote = Some(c),
-                    (Some(q), _) if q == c => quote = None,
+                    (None, b'"' | b'\'') => {
+                        quote = Some((c, i));
+                        attributes += 1;
+                    }
+                    (Some((q, start)), _) if q == c => {
+                        quote = None;
+                        longest = longest.max(i - start - 1);
+                    }
                     _ => {}
                 }
                 quote.is_none() && c == b'>'
             });
+            if longest > MAX_VALUE {
+                return Err(format!("an attribute is longer than {MAX_VALUE} bytes"));
+            }
+            if attributes > MAX_ATTRIBUTES {
+                return Err(format!(
+                    "an element has more than {MAX_ATTRIBUTES} attributes"
+                ));
+            }
             if let Some(close) = close {
+                let tag = rest[..close].windows(5);
+                namespaces += tag.filter(|w| w == b"xmlns").count();
+                if namespaces > MAX_NAMESPACES {
+                    return Err(format!("more than {MAX_NAMESPACES} namespaces"));
+                }
                 if rest[close - 1] != b'/' {
                     depth += 1;
                     if depth > MAX_XML_DEPTH {
@@ -166,6 +202,22 @@ mod tests {
         assert!(nesting(&nested(max, "<a>", "</a>")).is_ok());
         let e = nesting(&nested(max + 1, "<a>", "</a>")).unwrap_err();
         assert!(e.contains("more than 300"), "{e}");
+        let many = |count| format!("<a{}/>", " b='>'".repeat(count));
+        assert!(nesting(&many(MAX_ATTRIBUTES)).is_ok());
+        let e = nesting(&many(MAX_ATTRIBUTES + 1)).unwrap_err();
+        assert!(e.contains("more than 1000 attributes"), "{e}");
+        let long = |length| format!("<a b='{}'/>", "c".repeat(length));
+        assert!(nesting(&long(MAX_VALUE)).is_ok());
+        let e = nesting(&long(MAX_VALUE + 1)).unwrap_err();
+        assert!(e.contains("longer than 4096"), "{e}");
+        let spaces = |count| "<a xmlns:b='c'/>".repeat(count);
+        assert!(nesting(&spaces(MAX_NAMESPACES)).is_ok());
+        let e = nesting(&spaces(MAX_NAMESPACES + 1)).unwrap_err();
+        assert!(e.contains("more than 1000 namespaces"), "{e}");
+        // The first `-->` that may end a comment is after its start.
+        let deep = nested(max + 1, "<a>", "</a>");
+        assert!(nesting(&format!("<!-->{deep}-->")).is_ok());
+        assert!(nesting(&format!("<!--><![CDATA[-->{deep}")).is_err());
         // Siblings, empty elements, quoted `>`, comments, CDATA, processing
         // instructions and doctypes don't nest.
         assert!(nesting(&"<a></a>".repeat(max * 2)).is_ok());
