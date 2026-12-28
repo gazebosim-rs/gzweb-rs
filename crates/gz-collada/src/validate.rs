@@ -85,7 +85,12 @@ fn accessor(doc: &Document<'_>, source: &Uri<'_, Accessor<'_>>) -> Result<(), St
 /// more than its `<node>` nesting, which the parser caps at 256.
 pub(crate) const MAX_XML_DEPTH: usize = 300;
 
-/// Fails if elements nest deeper than [`MAX_XML_DEPTH`]. A scan of the
+/// Most attributes of one element. COLLADA has at most a handful, and
+/// roxmltree compares each with all before it.
+const MAX_ATTRIBUTES: usize = 1000;
+
+/// Fails if elements nest deeper than [`MAX_XML_DEPTH`] or have more than
+/// [`MAX_ATTRIBUTES`]. A scan of the
 /// text, skipping comments, CDATA, processing instructions and the
 /// doctype; anything malformed is left to the XML parser to report.
 pub(crate) fn nesting(text: &str) -> Result<(), String> {
@@ -126,14 +131,23 @@ pub(crate) fn nesting(text: &str) -> Result<(), String> {
         } else {
             // A start tag; `>` may appear in quoted attribute values.
             let mut quote = None;
+            let mut attributes = 0;
             let close = rest.iter().position(|&c| {
                 match (quote, c) {
-                    (None, b'"' | b'\'') => quote = Some(c),
+                    (None, b'"' | b'\'') => {
+                        quote = Some(c);
+                        attributes += 1;
+                    }
                     (Some(q), _) if q == c => quote = None,
                     _ => {}
                 }
                 quote.is_none() && c == b'>'
             });
+            if attributes > MAX_ATTRIBUTES {
+                return Err(format!(
+                    "an element has more than {MAX_ATTRIBUTES} attributes"
+                ));
+            }
             if let Some(close) = close {
                 if rest[close - 1] != b'/' {
                     depth += 1;
@@ -166,6 +180,10 @@ mod tests {
         assert!(nesting(&nested(max, "<a>", "</a>")).is_ok());
         let e = nesting(&nested(max + 1, "<a>", "</a>")).unwrap_err();
         assert!(e.contains("more than 300"), "{e}");
+        let many = |count| format!("<a{}/>", " b='>'".repeat(count));
+        assert!(nesting(&many(MAX_ATTRIBUTES)).is_ok());
+        let e = nesting(&many(MAX_ATTRIBUTES + 1)).unwrap_err();
+        assert!(e.contains("more than 1000 attributes"), "{e}");
         // Siblings, empty elements, quoted `>`, comments, CDATA, processing
         // instructions and doctypes don't nest.
         assert!(nesting(&"<a></a>".repeat(max * 2)).is_ok());

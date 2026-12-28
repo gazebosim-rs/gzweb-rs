@@ -243,6 +243,14 @@ impl<'a> Primitive<'a> {
 
 pub(crate) struct Positions<'a>(Option<slice::ChunksExact<'a, f32>>);
 
+impl Positions<'_> {
+    /// gz-collada: one value, without reading those before it.
+    pub(crate) fn at(&self, index: u32) -> Option<Vec3> {
+        let v = self.0.as_ref()?.clone().nth(index as usize)?;
+        Some([v[0], v[1], v[2]])
+    }
+}
+
 impl Iterator for Positions<'_> {
     type Item = Vec3;
 
@@ -266,6 +274,14 @@ pub(crate) type Normals<'a> = Positions<'a>;
 pub(crate) type Colors<'a> = Positions<'a>;
 
 pub(crate) struct Texcoords<'a>(Option<slice::ChunksExact<'a, f32>>);
+
+impl Texcoords<'_> {
+    /// gz-collada: one value, without reading those before it.
+    pub(crate) fn at(&self, index: u32) -> Option<Vec2> {
+        let v = self.0.as_ref()?.clone().nth(index as usize)?;
+        Some([v[0], v[1]])
+    }
+}
 
 impl Iterator for Texcoords<'_> {
     type Item = Vec2;

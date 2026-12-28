@@ -21,8 +21,11 @@ use crate::vendor::collada::{
 const BUDGET: usize = 1_000_000;
 
 /// Deepest node chain, counting `<instance_node>` expansions (the assembly
-/// recurses). Literal nesting is capped lower, by the parser.
-const MAX_DEPTH: usize = 1024;
+/// recurses, a few kB a level). Literal nesting is capped by the parser.
+const MAX_DEPTH: usize = 256;
+
+/// Bytes of the names of a node that cost as much of the budget as the node.
+const NAME_BYTES: usize = 64;
 
 struct Builder<'d, 'a> {
     doc: &'d Document<'a>,
@@ -122,7 +125,9 @@ impl<'a> Builder<'_, 'a> {
     fn build_node(&mut self, index: usize) -> Result<crate::Node, String> {
         let doc = self.doc;
         let node: &Node<'a> = &doc.library_visual_scenes.nodes[index];
-        self.spend(1)?;
+        // Each instance copies them.
+        let names = [node.name, node.id].into_iter().flatten().map(str::len);
+        self.spend(1 + names.sum::<usize>() / NAME_BYTES)?;
         self.controllers += node.instance_controllers;
         let mut primitives = Vec::new();
         for instance in &node.instance_geometry {
@@ -131,19 +136,21 @@ impl<'a> Builder<'_, 'a> {
                 .get(&instance.url)
                 .ok_or_else(|| format!("<instance_geometry>: no geometry #{url}"))?;
             for (i, prim) in geometry.mesh.primitives.iter().enumerate() {
+                self.spend(1)?;
                 let Some(mesh) = self.mesh(geometry, i)? else {
                     continue;
                 };
-                // The material this instance binds to the primitive's symbol;
-                // an unbound symbol gets the default material.
-                let binding = prim
-                    .material
-                    .and_then(|symbol| instance.materials.get(symbol));
-                let material = match binding {
-                    Some(binding) => Some(self.material(binding.target.as_str())?),
-                    None => None,
-                };
-                self.spend(1)?;
+                // The material this instance binds to the primitive's symbol,
+                // else, as in gz-common, the one with the symbol as its id.
+                // Without either, the default material.
+                let id = prim.material.and_then(|symbol| {
+                    let binding = instance.materials.get(symbol);
+                    let materials = &doc.library_materials.materials;
+                    binding
+                        .map(|binding| binding.target.as_str())
+                        .or_else(|| materials.contains_key(symbol).then_some(symbol))
+                });
+                let material = id.map(|id| self.material(id)).transpose()?;
                 primitives.push(crate::Primitive { mesh, material });
             }
         }
@@ -229,14 +236,13 @@ fn build_mesh(doc: &Document<'_>, geometry: &Geometry<'_>, index: usize) -> crat
         mesh: iter::Mesh { doc, xml: geometry },
         xml: &geometry.mesh.primitives[index],
     };
-    let p: Vec<_> = prim.positions().collect();
-    let n: Vec<_> = prim.normals().collect();
-    let t: Vec<_> = prim.texcoords(0).collect();
-    let c: Vec<_> = prim.colors().collect();
+    // Not collected: many primitives may share one large source.
+    let (p, n) = (prim.positions(), prim.normals());
+    let (t, c) = (prim.texcoords(0), prim.colors());
     let mut normal_faces = prim.normal_indices();
     let mut uv_faces = prim.texcoord_indices(0);
     let mut color_faces = prim.color_indices();
-    let (mut use_n, mut use_t, mut use_c) = (!n.is_empty(), !t.is_empty(), !c.is_empty());
+    let (mut use_n, mut use_t, mut use_c) = (n.len() > 0, t.len() > 0, c.len() > 0);
 
     let mut mesh = crate::Mesh::default();
     let mut normals = Vec::new();
@@ -249,20 +255,20 @@ fn build_mesh(doc: &Document<'_>, geometry: &Geometry<'_>, index: usize) -> crat
         use_n &= nf.is_some();
         use_t &= tf.is_some();
         use_c &= cf.is_some();
-        let Some(positions) = gather(&p, face) else {
+        let Some(positions) = gather(face, |i| p.at(i)) else {
             continue;
         };
         mesh.positions.extend(positions);
         // A bad attribute index drops that attribute, not the face.
-        match nf.and_then(|f| gather(&n, f)) {
+        match nf.and_then(|f| gather(f, |i| n.at(i))) {
             Some(v) => normals.extend(v),
             None => use_n = false,
         }
-        match tf.and_then(|f| gather(&t, f)) {
+        match tf.and_then(|f| gather(f, |i| t.at(i))) {
             Some(v) => texcoords.extend(v),
             None => use_t = false,
         }
-        match cf.and_then(|f| gather(&c, f)) {
+        match cf.and_then(|f| gather(f, |i| c.at(i))) {
             Some(v) => colors.extend(v.map(|[r, g, b]| [r, g, b, 1.0])),
             None => use_c = false,
         }
@@ -280,8 +286,7 @@ fn build_mesh(doc: &Document<'_>, geometry: &Geometry<'_>, index: usize) -> crat
 }
 
 /// The three values `face` indexes, or `None` if any index is out of range.
-fn gather<T: Copy>(values: &[T], face: [u32; 3]) -> Option<[T; 3]> {
-    let get = |i: u32| values.get(i as usize).copied();
+fn gather<T>(face: [u32; 3], get: impl Fn(u32) -> Option<T>) -> Option<[T; 3]> {
     Some([get(face[0])?, get(face[1])?, get(face[2])?])
 }
 
@@ -384,9 +389,9 @@ mod tests {
 
     #[test]
     fn gather_checks_every_index() {
-        let v = [10, 20, 30];
-        assert_eq!(gather(&v, [2, 0, 1]), Some([30, 10, 20]));
-        assert_eq!(gather(&v, [0, 1, 3]), None);
+        let at = |i: u32| [10, 20, 30].get(i as usize).copied();
+        assert_eq!(gather([2, 0, 1], at), Some([30, 10, 20]));
+        assert_eq!(gather([0, 1, 3], at), None);
     }
 
     #[test]

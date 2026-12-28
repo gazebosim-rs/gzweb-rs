@@ -337,7 +337,15 @@ fn parse_primitive<'a>(node: xml::Node<'a, '_>, ty: PrimitiveType) -> io::Result
         match node.tag_name().name() {
             "input" => {
                 let i = SharedInput::parse(node)?;
-                stride = cmp::max(stride, i.offset + 1);
+                // gz-collada: upstream overflowed.
+                let Some(needed) = i.offset.checked_add(1) else {
+                    bail!(
+                        "<input> offset {} is too large ({})",
+                        i.offset,
+                        node.node_location()
+                    );
+                };
+                stride = cmp::max(stride, needed);
                 match i.semantic {
                     InputSemantic::VERTEX => {
                         // ignore all position streams except 0 - there can be only one position
@@ -481,7 +489,8 @@ fn parse_primitive<'a>(node: xml::Node<'a, '_>, ty: PrimitiveType) -> io::Result
 
                     #[allow(clippy::cast_possible_truncation)]
                     let added = (p.len() - prev_len) as u32;
-                    if added % stride != 0 {
+                    // gz-collada: without an <input>, upstream divided by zero.
+                    if stride == 0 || added % stride != 0 {
                         bail!(
                             "incorrect index count in <p> element, expected multiple of {}, but found {} ({})",
                             stride,
