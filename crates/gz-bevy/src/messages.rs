@@ -175,7 +175,7 @@ pub fn clock_now() -> String {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        chrono::Local::now().format("%H:%M:%S").to_string()
+        jiff::Zoned::now().strftime("%H:%M:%S").to_string()
     }
 }
 
